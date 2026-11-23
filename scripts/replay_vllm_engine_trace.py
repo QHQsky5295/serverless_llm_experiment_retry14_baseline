@@ -1170,9 +1170,14 @@ def load_loquetier_static_plan(cfg, pool_ids=None):
     plan = _load_json(path)
     shards = plan.get('shards', [])
     ids = [aid for shard in shards for aid in shard.get('adapter_ids', [])]
+    rule = 'descending_static_bytes_then_ID_least_bytes_count_index_v1'
+    if cfg.get('static_initialization') is not None:
+        from loquetier_static_budget import RULE, evidence
+        evidence(cfg, plan, _load_json, _sha)
+        rule = RULE
     if (plan.get('schema') != 'ieee_tc_loquetier_static_capacity_v1'
             or plan.get('no_trace_read') is not True or plan.get('adapter_count') != 500
-            or plan.get('sharding_rule') != 'descending_static_bytes_then_ID_least_bytes_count_index_v1'
+            or plan.get('sharding_rule') != rule
             or plan.get('context_tokens') != cfg['native_args']['context_tokens']
             or plan.get('base_model') != cfg['native_args']['model_dir']
             or plan.get('base_config_sha256') != _sha(Path(plan['base_model'])/'config.json')
@@ -1311,6 +1316,8 @@ def loquetier_worker_context(config_path, index):
     cfg = _load_json(config_path)
     expected = {str(SCRIPT_DIR/n) for n in ('replay_vllm_engine_trace.py',
         'ieee_tc_serverless_measurement.py', 'prepare_ieee_tc_serverless_stack.py')}
+    if cfg.get('static_initialization') is not None:
+        expected.update(str(SCRIPT_DIR/n) for n in ('loquetier_static_init.py','loquetier_static_budget.py'))
     if (cfg.get('schema') != 'ieee_tc_loquetier_native_service_v1'
             or type(index) is not int or not 0 <= index < len(cfg['gpu_ids'])
             or set(cfg.get('source_sha256', {})) != expected
@@ -1445,9 +1452,14 @@ def _load_loquetier_native_bridge(cfg, index, plan, emit):
     base = MixedLlamaForCausalLM.from_pretrained(basepath,
         low_cpu_mem_usage=True, torch_dtype=dtype).to(device)
     LoquetierFramework.BaseModelList[basepath] = base
-    models = [LoquetierFramework.load_model(paths[aid], use_fast=False, torch_dtype=dtype) for aid in aids]
-    mixed = MixedLoraModel(create_virtual_model(base),
-        {aid: model.base_model for aid,model in zip(aids,models)}, dtype=dtype, device=device, apply_scaling='A')
+    staged = cfg.get('static_initialization') is not None
+    if staged:
+        from loquetier_static_init import build_static
+        mixed = build_static(base, paths, plan['shards'][index]['native_max_rank'], dtype, device)
+    else:
+        models = [LoquetierFramework.load_model(paths[aid], use_fast=False, torch_dtype=dtype) for aid in aids]
+        mixed = MixedLoraModel(create_virtual_model(base),
+            {aid: model.base_model for aid,model in zip(aids,models)}, dtype=dtype, device=device, apply_scaling='A')
     generation = GenerationConfig.from_pretrained(basepath)
     generation.do_sample, generation.num_beams = False, 1
     generation.eos_token_id, generation.max_length = None, cfg['native_args']['context_tokens']
@@ -1480,9 +1492,22 @@ def _load_loquetier_native_bridge(cfg, index, plan, emit):
             release=release, device_guard=device_guard)
         emit(dict(event='loquetier_inference_owner_release', index=index,
                   at=time.perf_counter(), capacity=capacity_receipt))
-    bridge = LoquetierNativeBatchBridge(generator, request_factory, cfg['native_args']['batch_size'],
-        max_prompt_tokens=capacity['prompt_tokens'] if capacity else None)
-    if capacity is None:
+    batch = cfg['native_args']['batch_size']
+    staged_receipt = None
+    max_prompt = capacity['prompt_tokens'] if capacity else None
+    if staged:
+        from loquetier_static_budget import batch_capacity, evidence
+        calibration = evidence(cfg, plan, _load_json, _sha)
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        free,total = torch.cuda.mem_get_info()
+        staged_receipt = batch_capacity(calibration, live=torch.cuda.memory_allocated(),
+            reserved=torch.cuda.memory_reserved(), free=free, total=total)
+        batch, max_prompt = staged_receipt['batch'], calibration['prompt_tokens']
+        emit(dict(event='loquetier_full_static_pool_capacity', index=index,
+                  at=time.perf_counter(), capacity=staged_receipt))
+    bridge = LoquetierNativeBatchBridge(generator, request_factory, batch, max_prompt_tokens=max_prompt)
+    if capacity is None and not staged:
         bridge.native_models = models  # Legacy behavior and execution identity preserved.
     bridge.startup = dict(registry=registry, adapter_ids=dict(generator._tc_loquetier_registry),
         adapter_paths=paths, cuda_device_count=torch.cuda.device_count(),
@@ -1490,6 +1515,8 @@ def _load_loquetier_native_bridge(cfg, index, plan, emit):
         reserved_bytes=torch.cuda.memory_reserved(0), native_kernel_sha256=_sha(_kernels.__file__))
     if capacity_receipt is not None:
         bridge.startup['inference_capacity'] = capacity_receipt
+    if staged:
+        bridge.startup['static_initialization'] = staged_receipt
     return bridge
 
 
@@ -1606,6 +1633,15 @@ def validate_loquetier_ready_receipt(receipt, *, cfg, index, plan, identity,
             raise ValueError('Loquetier capacity receipt byte accounting differs')
     elif 'inference_capacity' in receipt:
         raise ValueError('legacy Loquetier receipt unexpectedly changed ownership policy')
+    if cfg.get('static_initialization') is not None:
+        from loquetier_static_budget import batch_capacity, evidence
+        staged=receipt['static_initialization']
+        checked=batch_capacity(evidence(cfg,plan,_load_json,_sha),live=receipt['allocated_bytes'],
+            reserved=receipt['reserved_bytes'],free=staged['free_bytes'],total=staged['total_bytes'])
+        if checked!=staged:
+            raise ValueError('static Loquetier worker batch has no matching physical capacity')
+    elif 'static_initialization' in receipt:
+        raise ValueError('unexpected static initialization on original Loquetier path')
 
 
 class NativeSloraRequestHandler:
@@ -1844,6 +1880,9 @@ async def _resident_http_service(config_path, http_path, output, private_root):
     sources = {str(SCRIPT_DIR/name): _sha(SCRIPT_DIR/name) for name in
         ('replay_vllm_engine_trace.py', 'ieee_tc_serverless_measurement.py',
          'prepare_ieee_tc_serverless_stack.py')}
+    if cfg.get('static_initialization') is not None:
+        sources.update({str(SCRIPT_DIR/name):_sha(SCRIPT_DIR/name)
+                        for name in ('loquetier_static_init.py','loquetier_static_budget.py')})
     worker_cfg = dict(cfg, model=http['model'], main_repo=http['main_repo'], output=str(output),
         source_sha256=sources, native_toolchain=toolchain,
         remote_config=remote, adapters={aid: [i if slora or dlora else i+1, paths[aid]] for i, aid in enumerate(sorted(paths))})
