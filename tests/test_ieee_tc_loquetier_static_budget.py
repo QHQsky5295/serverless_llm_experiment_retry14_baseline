@@ -8,7 +8,8 @@ import unittest
 
 SCRIPTS = Path(__file__).resolve().parents[1]/'scripts'
 sys.path.insert(0, str(SCRIPTS))
-from loquetier_static_budget import POLICY, RULE, batch_capacity, evidence
+from loquetier_static_budget import (POLICY, RULE, REFINED_POLICY, REFINED_RULE,
+                                    batch_capacity, evidence, refined_rank_partition)
 from loquetier_static_init import rank_partition
 
 
@@ -57,6 +58,34 @@ class StaticBudget(unittest.TestCase):
                             dict(plan,batch_size=1)):
                 with self.assertRaises(ValueError):
                     evidence(cfg,altered,*args)
+
+            three = dict(plan, sharding_rule=REFINED_RULE,
+                         shards=[dict(native_max_rank=r,adapter_ids=ids)
+                                 for r,ids in refined_rank_partition(items,3)])
+            new_cfg = dict(cfg,gpu_ids=[0,1,2],static_initialization=dict(
+                cfg['static_initialization'],policy=REFINED_POLICY))
+            self.assertEqual(evidence(new_cfg,three,*args),self.env)
+            for bad_cfg,bad_plan in ((cfg,three),(new_cfg,plan),
+                    (dict(new_cfg,gpu_ids=[0,0,1]),three),(dict(new_cfg,gpu_ids=[0,1]),three),
+                    (new_cfg,dict(three,shards=three['shards'][::-1])),
+                    (new_cfg,dict(three,shards=three['shards'][:2]+three['shards'][:1])),
+                    (new_cfg,dict(three,pool_index_sha256='wrong')),
+                    (dict(new_cfg,native_kernel_sha256='wrong'),three)):
+                with self.subTest(bad_cfg=bad_cfg,bad_plan=bad_plan), self.assertRaises(ValueError):
+                    evidence(bad_cfg,bad_plan,*args)
+
+    def test_rank_refinement_uses_only_static_catalogue(self):
+        items = [dict(id=f'r{rank}-{i:03}',native_max_rank=rank)
+                 for rank,n in [(8,350),(16,150)] for i in range(n)]
+        result = refined_rank_partition(items,3)
+        self.assertEqual([(r,len(ids)) for r,ids in result],[(8,175),(8,175),(16,150)])
+        self.assertEqual(result,refined_rank_partition(items[::-1],3))
+        self.assertEqual(result[0][1],[row['id'] for row in items[:350:2]])
+        self.assertEqual(result[1][1],[row['id'] for row in items[1:350:2]])
+        self.assertEqual(result[2][1],[row['id'] for row in items[350:]])
+        for catalog,devices in (([],3),(items,2),(items,501),(items,True),(items+[items[0]],3)):
+            with self.assertRaises(ValueError):
+                refined_rank_partition(catalog,devices)
 
 
 if __name__ == '__main__':

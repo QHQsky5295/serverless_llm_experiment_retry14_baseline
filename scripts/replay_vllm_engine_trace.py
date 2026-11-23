@@ -1172,9 +1172,9 @@ def load_loquetier_static_plan(cfg, pool_ids=None):
     ids = [aid for shard in shards for aid in shard.get('adapter_ids', [])]
     rule = 'descending_static_bytes_then_ID_least_bytes_count_index_v1'
     if cfg.get('static_initialization') is not None:
-        from loquetier_static_budget import RULE, evidence
+        from loquetier_static_budget import evidence, placement_rule
         evidence(cfg, plan, _load_json, _sha)
-        rule = RULE
+        rule = placement_rule(cfg['static_initialization'])
     if (plan.get('schema') != 'ieee_tc_loquetier_static_capacity_v1'
             or plan.get('no_trace_read') is not True or plan.get('adapter_count') != 500
             or plan.get('sharding_rule') != rule
