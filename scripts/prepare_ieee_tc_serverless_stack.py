@@ -455,9 +455,53 @@ def slora_measurement_sources(native_source: Path, *, host_layout: str = 'native
     return replacements
 
 
+def slora_llama3_rotary_source(native_source: Path, model_config: Path):
+    """Port only the checkpoint's RoPE map to the legacy Torch/Transformers S-LoRA worker."""
+    name = 'slora/models/llama/model.py'
+    data = (native_source / name).read_bytes()
+    if sha(data) != '9a5c8272f14dbc4cc81735f78b81dbae742b30ef233ad0456094c0ce2d23dcb7':
+        raise ValueError('unrecognized S-LoRA rotary implementation')
+    cfg = json.loads(model_config.read_bytes())
+    rope = cfg.get('rope_scaling') or {}
+    if not (cfg['model_type'] == 'llama' and rope.get('rope_type') == 'llama3'
+            and 0 < rope['low_freq_factor'] < rope['high_freq_factor']
+            and rope['original_max_position_embeddings'] > 0 and rope['factor'] >= 1
+            and not cfg.get('use_dynamic_ntk', False)):
+        raise ValueError('expected a Llama 3 frequency-scaled checkpoint')
+    # Only this new view gets the extension. Native kernels, execution/batching, input mode,
+    # weights, and the non-llama3 behaviour remain unchanged. No runtime HF version upgrade.
+    extension = '''    def _tc_llama3_rotary_frequencies(self):
+        import math
+        scaling = self.config["rope_scaling"]
+        inv = 1.0 / (self.config["rope_theta"] ** (torch.arange(
+            0, self.head_dim_, 2, device="cpu", dtype=torch.float32) / self.head_dim_))
+        wavelength = 2.0 * math.pi / inv
+        lo, hi = scaling["low_freq_factor"], scaling["high_freq_factor"]
+        old, factor = scaling["original_max_position_embeddings"], scaling["factor"]
+        smooth = (old / wavelength - lo) / (hi - lo)
+        blend = (1.0 - smooth) * inv / factor + smooth * inv
+        return torch.where(wavelength < old / hi, inv,
+                           torch.where(wavelength > old / lo, inv / factor, blend))
+
+    def _tc_init_llama3_rotary(self):
+        # max_position_embeddings is already the extended limit for this checkpoint.
+        limit = self.config.get("max_sequence_length", self.config["max_position_embeddings"])
+        pos = torch.arange(limit + 1024 * 64, device="cpu", dtype=torch.float32)
+        phase = torch.outer(pos, self._tc_llama3_rotary_frequencies())
+        self._cos_cached = torch.cos(phase).to(torch.float16).cuda()
+        self._sin_cached = torch.sin(phase).to(torch.float16).cuda()
+
+'''
+    marker = '    def _init_to_get_rotary(self, default_base=10000.0):\n'
+    new = replace_once(data.decode(), marker, extension + marker +
+        '        if (self.config.get("rope_scaling") or {}).get("rope_type") == "llama3":\n'
+        '            return self._tc_init_llama3_rotary()\n')
+    return name, new, sha(data)
+
+
 def prepare_slora_measurement_view(native_source: Path, output: Path, main_repo: Path,
                                    *, host_layout: str = 'native_v1', worker_lifecycle: bool = False,
-                                   input_mode: str = 'native_text_v1') -> dict:
+                                   input_mode: str = 'native_text_v1', model_config: Path | None = None) -> dict:
     """Exclusive native view with explicit HOST/input/lifecycle adaptations."""
     native_source, main_repo = native_source.resolve(strict=True), main_repo.resolve(strict=True)
     if output.exists() or output.is_symlink():
@@ -466,6 +510,14 @@ def prepare_slora_measurement_view(native_source: Path, output: Path, main_repo:
         raise ValueError('source view must be outside the preserved native checkout')
     replacements = slora_measurement_sources(native_source, host_layout=host_layout,
                                              worker_lifecycle=worker_lifecycle, input_mode=input_mode)
+    rotary_meta = {}
+    if model_config is not None:
+        model_config = model_config.resolve(strict=True)
+        name, replacement, base_hash = slora_llama3_rotary_source(native_source, model_config)
+        replacements[name] = replacement
+        rotary_meta = dict(model_compatibility='slora_llama3_frequency_map_v1',
+                           model_config_sha256=sha(model_config.read_bytes()), rotary_source=name,
+                           original_rotary_sha256=base_hash)
     support = ROOT/'scripts/ieee_tc_serverless_measurement.py'
     shared_package = (main_repo/'faaslora').resolve(strict=True)
     output.mkdir(mode=0o700)
@@ -501,7 +553,7 @@ def prepare_slora_measurement_view(native_source: Path, output: Path, main_repo:
         worker_lifecycle_scope='TP1_owned_router_detokenizer' if worker_lifecycle else None,
         host_layout_scope=('TP1_nonGQA_FP16_real_swap_unified_pool_not_BMM'
                            if host_layout == 'packed_views_v1' else 'native'),
-        performance_run_authorized=False)
+        performance_run_authorized=False, **rotary_meta)
     with (output/'measurement_manifest.json').open('x') as handle:
         json.dump(result, handle, indent=2)
     return result
@@ -2916,6 +2968,8 @@ def main() -> None:
     for name in ('native-source', 'output', 'main-repo'):
         slora.add_argument('--'+name, type=Path, required=True)
     slora.add_argument('--host-layout', choices=('native_v1', 'packed_views_v1'), default='native_v1')
+    slora.add_argument('--input-mode', choices=('native_text_v1', 'canonical_token_ids_v1'), default='native_text_v1')
+    slora.add_argument('--model-config', type=Path, help='Opt in to checkpoint-correct Llama 3 rotary frequencies.')
     slora.add_argument('--worker-lifecycle', action='store_true',
                        help='Explicit TP1 native-ready receipt and owned-child cleanup; default unchanged.')
     loquetier = sub.add_parser('prepare-loquetier-measurement-view')
@@ -2995,7 +3049,8 @@ def main() -> None:
         return
     if args.action == 'prepare-slora-measurement-view':
         print(json.dumps(prepare_slora_measurement_view(args.native_source, args.output,
-            args.main_repo, host_layout=args.host_layout, worker_lifecycle=args.worker_lifecycle), indent=2))
+            args.main_repo, host_layout=args.host_layout, worker_lifecycle=args.worker_lifecycle,
+            input_mode=args.input_mode, model_config=args.model_config), indent=2))
         return
     if args.action == 'http-replay':
         http_replay(args)
