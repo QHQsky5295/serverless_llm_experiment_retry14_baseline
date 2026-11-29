@@ -1348,7 +1348,9 @@ def qualified_http_population(cfg):
         return False
     if view == 'trace_w0_arrival_rate_v1':
         rate = cfg.get('rate_scale')
-        return (count == 4000 and cfg.get('schema') in ('ieee_tc_serverless_http_replay_v1', 'ieee_tc_slora_http_replay_v1')
+        return (count == 4000 and cfg.get('schema') in (
+                    'ieee_tc_serverless_http_replay_v1', 'ieee_tc_slora_http_replay_v1',
+                    'ieee_tc_hydraserve_http_replay_v1', 'ieee_tc_loquetier_http_replay_v1')
                 and cfg.get('experiment_role') == 'arrival_rate_sensitivity_v1'
                 and cfg.get('replay_profile') == 'W0' and type(rate) in (int, float)
                 and rate in (.5, 1., 2., 4., 8.)
@@ -1378,7 +1380,7 @@ def load_http_replay_plan(cfg, *, trace=None):
     view = cfg.get('request_view', 'trace_prefix_v1')
     if view == 'trace_w0_arrival_rate_v1':
         if not qualified_http_population(cfg):
-            raise ValueError('invalid ServerlessLLM W0 arrival sensitivity population')
+            raise ValueError('invalid registered W0 arrival sensitivity population')
         plan = FrozenReplayPlan.load(path, profile='W0', count=cfg['request_count'], rate_scale=cfg['rate_scale'])
         if (plan.source_count != 4000 or len(plan.entries) != 4000 or plan.source_sha256 != cfg.get('trace_sha256')
                 or plan.identity()['view_sha256'] != cfg.get('replay_view_sha256')):

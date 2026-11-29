@@ -1079,13 +1079,14 @@ def loquetier_capacity_evidence(cfg, plan):
             or _sha(policy['evidence']) != policy['evidence_sha256']):
         raise ValueError('explicit SHA-bound Loquetier inference capacity policy required')
     proof = _load_json(Path(policy['evidence']))
+    from loquetier_capacity_origin import capacity_manifest_id
     forward, model = proof.get('forward_capacity', {}), proof.get('capacity_model', {})
     largest = max(plan['shards'], key=lambda s: (s['weights_and_kv_accounted_bytes'], -s['index']))
     if (proof.get('schema') != 'ieee_tc_loquetier_native_capacity_probe_v1'
             or proof.get('passed') is not True or proof.get('phase') != 'weights_and_kv_ready'
             or proof.get('performance_run') is not False or forward.get('passed') is not True
             or proof.get('static_plan_sha256') != cfg['static_plan_sha256']
-            or proof.get('measurement_manifest_sha256') != cfg['source_view_manifest_sha256']
+            or proof.get('measurement_manifest_sha256') != capacity_manifest_id(cfg)
             or proof.get('native_kernel_sha256') != cfg['native_kernel_sha256']
             or plan.get('base_config_sha256') != _sha(Path(plan['base_model'])/'config.json')
             or proof.get('shard') != largest or proof.get('loaded_adapter_count') != largest['adapter_count']
