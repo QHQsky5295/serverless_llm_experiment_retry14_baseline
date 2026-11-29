@@ -950,6 +950,25 @@ class W1ReplayViewTests(unittest.TestCase):
         self.cfg = dict(trace=str(self.trace), trace_sha256=launch.sha(self.trace.read_bytes()),
                         request_count=4000, request_view='trace_w1_v1')
 
+    def test_registered_w0_arrival_rate_changes_only_times_in_shared_input_path(self):
+        from faaslora.datasets.workload_generator import FrozenReplayPlan
+        standard = FrozenReplayPlan.load(self.trace, count=4000)
+        scaled = FrozenReplayPlan.load(self.trace, count=4000, rate_scale=2.)
+        cfg = dict(self.cfg, schema='ieee_tc_serverless_http_replay_v1',
+                   request_view='trace_w0_arrival_rate_v1', replay_profile='W0', rate_scale=2.,
+                   experiment_role='arrival_rate_sensitivity_v1', replay_view_sha256=scaled.identity()['view_sha256'])
+        for path in (None, self.trace):
+            plan = launch.load_http_replay_plan(cfg, trace=path)
+            self.assertEqual(plan, scaled)
+            self.assertEqual([(a.request_id, a.source_sha256, a.offset_s * 2) for a in plan.entries],
+                             [(a.request_id, a.source_sha256, a.offset_s) for a in standard.entries])
+        for change in (dict(schema='ieee_tc_vllm_http_replay_v1'), dict(request_count=1000),
+                       dict(replay_profile='W1'), dict(rate_scale=True), dict(rate_scale=0),
+                       dict(adapter_map='/not-an-arrival-index'), dict(experiment_role='full_workload_development_observation'),
+                       dict(replay_view_sha256=standard.identity()['view_sha256']), dict(trace_sha256='0'*64)):
+            with self.subTest(change=change),self.assertRaises(ValueError):
+                launch.load_http_replay_plan(dict(cfg, **change))
+
     def test_complete_view_matches_independent_phase_formula_and_native_entry(self):
         from faaslora.datasets.workload_generator import FrozenReplayPlan, prepare_frozen_http_request
         raw = self.trace.read_bytes()

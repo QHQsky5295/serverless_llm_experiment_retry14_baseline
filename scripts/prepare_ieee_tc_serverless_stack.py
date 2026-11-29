@@ -1346,6 +1346,13 @@ def qualified_http_population(cfg):
     view = cfg.get('request_view', 'trace_prefix_v1')
     if type(count) is not int:
         return False
+    if view == 'trace_w0_arrival_rate_v1':
+        rate = cfg.get('rate_scale')
+        return (count == 4000 and cfg.get('schema') == 'ieee_tc_serverless_http_replay_v1'
+                and cfg.get('experiment_role') == 'arrival_rate_sensitivity_v1'
+                and cfg.get('replay_profile') == 'W0' and type(rate) in (int, float)
+                and rate in (.5, 1., 2., 4., 8.)
+                and cfg.get('adapter_map') is None and cfg.get('adapter_map_sha256') is None)
     if view == 'trace_prefix_v1':
         return count in (100, 1000, 4000)
     if view in ('trace_w1_v1', 'trace_w2_v1'):
@@ -1369,6 +1376,14 @@ def load_http_replay_plan(cfg, *, trace=None):
     if trace is not None and Path(path).resolve() != Path(trace).resolve():
         raise ValueError('service and publisher trace differ')
     view = cfg.get('request_view', 'trace_prefix_v1')
+    if view == 'trace_w0_arrival_rate_v1':
+        if not qualified_http_population(cfg):
+            raise ValueError('invalid ServerlessLLM W0 arrival sensitivity population')
+        plan = FrozenReplayPlan.load(path, profile='W0', count=cfg['request_count'], rate_scale=cfg['rate_scale'])
+        if (plan.source_count != 4000 or len(plan.entries) != 4000 or plan.source_sha256 != cfg.get('trace_sha256')
+                or plan.identity()['view_sha256'] != cfg.get('replay_view_sha256')):
+            raise ValueError('published W0 arrival view does not match the registered source and time index')
+        return plan
     profile = {'trace_w1_v1':'W1', 'trace_w2_v1':'W2'}.get(view, 'W0')
     if cfg.get('replay_profile', profile) != profile or cfg.get('rate_scale', 1.) != 1.:
         raise ValueError('HTTP request view and replay transform differ')
