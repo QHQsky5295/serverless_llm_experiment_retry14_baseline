@@ -1348,7 +1348,7 @@ def qualified_http_population(cfg):
         return False
     if view == 'trace_w0_arrival_rate_v1':
         rate = cfg.get('rate_scale')
-        return (count == 4000 and cfg.get('schema') == 'ieee_tc_serverless_http_replay_v1'
+        return (count == 4000 and cfg.get('schema') in ('ieee_tc_serverless_http_replay_v1', 'ieee_tc_slora_http_replay_v1')
                 and cfg.get('experiment_role') == 'arrival_rate_sensitivity_v1'
                 and cfg.get('replay_profile') == 'W0' and type(rate) in (int, float)
                 and rate in (.5, 1., 2., 4., 8.)

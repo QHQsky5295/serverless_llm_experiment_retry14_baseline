@@ -969,6 +969,14 @@ class W1ReplayViewTests(unittest.TestCase):
             with self.subTest(change=change),self.assertRaises(ValueError):
                 launch.load_http_replay_plan(dict(cfg, **change))
 
+        # Resident S-LoRA uses the same external clock, native request
+        # identities, physical journal and deadline. Do not enable other schemas.
+        slora = dict(cfg, schema='ieee_tc_slora_http_replay_v1')
+        self.assertTrue(launch.qualified_http_population(slora))
+        self.assertEqual(launch.load_http_replay_plan(slora), plan)
+        with self.assertRaises(ValueError):
+            launch.load_http_replay_plan(dict(slora, replay_view_sha256=standard.identity()['view_sha256']))
+
     def test_complete_view_matches_independent_phase_formula_and_native_entry(self):
         from faaslora.datasets.workload_generator import FrozenReplayPlan, prepare_frozen_http_request
         raw = self.trace.read_bytes()
