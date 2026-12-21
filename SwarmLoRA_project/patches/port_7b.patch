@@ -703,7 +703,17 @@ diff --git a/src/controller/controller.py b/src/controller/controller.py
              result['routed_adapter'] = adapter_id
 
              return result
-@@ -2148,56 +2141,9 @@
+@@ -1868,6 +1861,9 @@
+ async def lifespan(app: FastAPI):
+     """Manage load balancer lifecycle."""
+     global lb
++    # On Python 3.9, Event and Lock bind at construction. Uvicorn creates
++    # its serving loop after CLI parsing, so construct this instance here.
++    lb = AsyncLoadBalancer(**controller_options)
+     await lb.start()
+
+     # Spawn initial workers if requested (concurrently with timeout)
+@@ -2148,56 +2144,9 @@
 
 
  @app.post("/v1/chat/completions")
@@ -763,7 +773,16 @@ diff --git a/src/controller/controller.py b/src/controller/controller.py
 
 
  @app.get("/v1/models")
-@@ -2402,7 +2348,7 @@
+@@ -2366,7 +2315,7 @@
+             aggregator_health_port_map[f"cuda:{gpu_idx}"] = int(port)
+         log(f"Using per-GPU aggregator health ports: {aggregator_health_port_map}")
+
+-    lb = AsyncLoadBalancer(
++    controller_options = dict(
+         max_workers=max_workers,
+         base_port=args.base_port,
+         aggregator_host=args.aggregator_host,
+@@ -2402,7 +2351,7 @@
      # Run with uvicorn
      uvicorn.run(
          app,
