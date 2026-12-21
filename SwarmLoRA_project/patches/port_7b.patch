@@ -1,0 +1,929 @@
+diff --git a/src/aggregator.py b/src/aggregator.py
+--- a/src/aggregator.py
++++ b/src/aggregator.py
+@@ -19,9 +19,10 @@
+ # Reuse JSON wire helpers from worker.utils (same codebase, same PYTHONPATH)
+ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'worker'))
+ from utils import send_msg, recv_msg, AGG_SECRET
++from host_relay import HostRelay
+
+ from config import (
+-    BASE_MODEL_ID, AGGREGATOR_DEVICE, WORKER_DEVICE, DTYPE,
++    BASE_MODEL_ID, AGGREGATOR_DEVICE, WORKER_DEVICE, DTYPE, DTYPE_CODE,
+     QUEUE_CAPACITY, MAX_TICKETS, MAX_WORKERS, MAX_WORKERS_PER_GPU,
+     DEFAULT_PORT, AGGREGATOR_HEALTH_PORT, PREFILL_CHUNK_SIZE,
+ )
+@@ -104,7 +105,7 @@
+         self._health_server = None
+         self._health_thread = None
+
+-        # Donor mode: copy weights from another aggregator via P2P
++        # Donor mode: copy weights from another aggregator via host staging
+         self.donor_host = donor_host
+         self.donor_port = donor_port
+         self._donor_mode = donor_host is not None and donor_port is not None
+@@ -196,7 +197,7 @@
+         log(f"  Memory: {mem:.2f} GB")
+
+     def _init_from_donor(self):
+-        """Initialize by copying weights from a donor aggregator via P2P."""
++        """Initialize by copying weights from a donor aggregator via host staging."""
+         log(f"\n[1/2] Connecting to donor aggregator at {self.donor_host}:{self.donor_port}...")
+
+         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+@@ -209,22 +210,17 @@
+             req['secret'] = AGG_SECRET
+         send_msg(sock, req)
+
+-        export = self._recv(sock, timeout=120.0)
+-        sock.close()
+-
+-        if not export:
+-            raise RuntimeError("Failed to receive weight export from donor")
+-        if export.get('type') != 'weight_export':
+-            raise RuntimeError(f"Unexpected response from donor: {export.get('type')}")
+-
+-        t0 = time.perf_counter()
+-
+-        # Import weights via P2P copy in C++
+-        ipc_handles = export['ipc_handles']
+-        self.ext_agg.import_weights_from_ipc(ipc_handles, self.aggregator_device_idx)
+-
+-        t1 = time.perf_counter()
+-        log(f"  P2P weight import: {t1-t0:.1f}s")
++        with sock:
++            export = self._recv(sock, timeout=120.0)
++            if not export or export.get("type") != "weight_export":
++                raise RuntimeError("Donor did not return a weight export")
++            t0 = time.perf_counter()
++            relay = HostRelay(sock)
++            self.ext_agg.import_weight_sequence(
++                export["weight_layout"], self.aggregator_device_idx, relay.receive
++            )
++            log(f"Host-staged import: {relay.count} tensors, {relay.transferred} bytes, "
++                f"{time.perf_counter() - t0:.3f}s")
+
+         # Receive norm_weights, model_config, model metadata from donor
+         self.norm_weights = export['norm_weights']
+@@ -246,10 +242,8 @@
+         log("\n[2/4] Serializing norm weights...")
+
+         def to_bytes(t):
+-            t_cpu = t.detach().cpu()
+-            if t_cpu.dtype == torch.bfloat16:
+-                t_cpu = t_cpu.to(torch.float32)
+-            return t_cpu.numpy().tobytes()
++            # Worker model_builder reads the norm wire format as np.float32.
++            return t.detach().cpu().float().numpy().tobytes()
+
+         self.norm_weights = {
+             'final_norm': to_bytes(self.model.model.norm.weight),
+@@ -282,7 +276,7 @@
+             self.hidden_size, self.intermediate_size,
+             self.num_kv_heads, self.head_dim,
+             PREFILL_CHUNK_SIZE,
+-            2 if DTYPE == torch.bfloat16 else 4
++            torch.empty((), dtype=DTYPE).element_size()
+         )
+
+         in_kb = self.slot_pool_info['input_buffer_size'] / 1024
+@@ -395,10 +389,10 @@
+         if msg.get('type') == 'export_weights':
+             log("Received weight export request from receiver aggregator")
+             try:
+-                ipc_handles = self.ext_agg.export_weight_ipc_handles()
++                layout, weights = self.ext_agg.export_weight_sequence()
+                 self._send(sock, {
+                     'type': 'weight_export',
+-                    'ipc_handles': ipc_handles,
++                    'weight_layout': layout,
+                     'norm_weights': self.norm_weights,
+                     'model_config': self.model_config_dict,
+                     'model_name': self.model_id,
+@@ -411,7 +405,9 @@
+                     'vocab_size': self.vocab_size,
+                     'rms_norm_eps': self.rms_norm_eps,
+                 })
+-                log("Weight export sent successfully")
++                # Keep the original registration loop available throughout the copy.
++                threading.Thread(target=HostRelay.send_export,
++                                 args=(sock.dup(), weights), daemon=True).start()
+             except Exception as e:
+                 log(f"Weight export failed: {e}")
+                 traceback.print_exc()
+@@ -589,7 +585,7 @@
+         log("Aggregator ready! Waiting for workers...")
+         log(f"Health endpoint: http://localhost:{self.health_port}/health")
+
+-        dtype_code = 15 if DTYPE == torch.bfloat16 else 16
++        dtype_code = DTYPE_CODE
+
+         # Slot-based main loop
+         self.ext_agg.aggregator_main_loop_slots(self.num_slots, dtype_code)
+@@ -654,9 +650,9 @@
+     parser.add_argument("--model", type=str, default=None,
+                         help=f"HuggingFace model ID to load (default: {BASE_MODEL_ID} from config)")
+     parser.add_argument("--donor-host", type=str, default=None,
+-                        help="Host of donor aggregator for P2P weight copy (enables donor mode)")
++                        help="Host of donor aggregator for host-staged weight copy (enables donor mode)")
+     parser.add_argument("--donor-port", type=int, default=None,
+-                        help="TCP port of donor aggregator for P2P weight copy")
++                        help="TCP port of donor aggregator for host-staged weight copy")
+     parser.add_argument("--num-slots", type=int, default=None,
+                         help="Slot pool size (default: MAX_WORKERS_PER_GPU from config). "
+                              "Raise this for standalone benchmarks that pack more concurrent "
+diff --git a/src/cpp_extensions/ext_aggregator.cpp b/src/cpp_extensions/ext_aggregator.cpp
+--- a/src/cpp_extensions/ext_aggregator.cpp
++++ b/src/cpp_extensions/ext_aggregator.cpp
+@@ -1210,34 +1210,30 @@
+ }
+
+
+-// ===== P2P WEIGHT TRANSFER (DONOR/RECEIVER AGGREGATOR) =====
+-
+-// Export CUDA IPC handles for all weight tensors so another aggregator can import them via P2P
+-py::dict export_weight_ipc_handles() {
++// Frozen deployment with no GPU peer mappings: metadata and a borrowed view list.
++// Keep the fused layout; the donor transmits only raw blocks, in schema order.
++py::tuple export_weight_sequence() {
+     if (!g_weights_initialized) {
+-        throw std::runtime_error("export_weight_ipc_handles: weights not initialized");
++        throw std::runtime_error("export_weight_sequence: weights not initialized");
+     }
+     if (!g_embed_lm_head_initialized) {
+-        throw std::runtime_error("export_weight_ipc_handles: embed/lm_head not initialized");
++        throw std::runtime_error("export_weight_sequence: embed/lm_head not initialized");
+     }
+
+     py::dict result;
+     result["num_layers"] = g_num_layers;
+     result["device_index"] = g_aggregator_device;
+
+-    // Export per-layer fused weight handles
++    py::list tensors;
++    auto get_handle = [&tensors](const torch::Tensor& t) -> int {
++        tensors.append(t);
++        return static_cast<int>(py::len(tensors)) - 1;
++    };
+     py::list layer_handles;
+     for (int i = 0; i < g_num_layers; ++i) {
+         auto& lw = g_layer_weights[i];
+         py::dict lh;
+
+-        // Helper: get IPC handle for a tensor
+-        auto get_handle = [](const torch::Tensor& t) -> py::bytes {
+-            cudaIpcMemHandle_t handle;
+-            CUDA_RT_CHECK(cudaIpcGetMemHandle(&handle, t.data_ptr()));
+-            return py::bytes(reinterpret_cast<char*>(&handle), sizeof(cudaIpcMemHandle_t));
+-        };
+-
+         lh["qkv_weight_handle"] = get_handle(lw.qkv_weight);
+         lh["qkv_weight_shape"] = py::make_tuple(lw.qkv_weight.size(0), lw.qkv_weight.size(1));
+         lh["o_weight_handle"] = get_handle(lw.o_weight);
+@@ -1271,11 +1267,6 @@
+     result["layers"] = layer_handles;
+
+     // Export embed and lm_head handles
+-    auto get_handle = [](const torch::Tensor& t) -> py::bytes {
+-        cudaIpcMemHandle_t handle;
+-        CUDA_RT_CHECK(cudaIpcGetMemHandle(&handle, t.data_ptr()));
+-        return py::bytes(reinterpret_cast<char*>(&handle), sizeof(cudaIpcMemHandle_t));
+-    };
+
+     result["embed_weight_handle"] = get_handle(g_embed_weight);
+     result["embed_weight_shape"] = py::make_tuple(g_embed_weight.size(0), g_embed_weight.size(1));
+@@ -1285,14 +1276,11 @@
+     // dtype
+     result["dtype_code"] = static_cast<int>(g_layer_weights[0].qkv_weight.scalar_type());
+
+-    printf("[C++ Aggregator] Exported IPC handles for %d layers + embed + lm_head\n", g_num_layers);
+-    fflush(stdout);
+-    return result;
++    return py::make_tuple(result, tensors);
+ }
+
+
+-// Import weights from another aggregator's IPC handles via P2P copy
+-void import_weights_from_ipc(py::dict handles_dict, int target_device_index) {
++void import_weight_sequence(py::dict handles_dict, int target_device_index, py::function receive) {
+     CUDA_RT_CHECK(cudaSetDevice(target_device_index));
+     g_aggregator_device = target_device_index;
+
+@@ -1306,30 +1294,16 @@
+
+     py::list layer_handles = handles_dict["layers"];
+
+-    // Helper: open IPC handle, copy to local tensor, close handle
+-    auto ipc_copy = [&](py::bytes handle_bytes, std::vector<int64_t> shape) -> torch::Tensor {
+-        std::string handle_str = handle_bytes;
+-        cudaIpcMemHandle_t handle;
+-        memcpy(&handle, handle_str.data(), sizeof(cudaIpcMemHandle_t));
+-
+-        void* remote_ptr = nullptr;
+-        CUDA_RT_CHECK(cudaIpcOpenMemHandle(&remote_ptr, handle, cudaIpcMemLazyEnablePeerAccess));
+-
+-        // IPC maps the remote pointer into this process's address space.
+-        // Under MPS, the visible device is always cuda:0 regardless of
+-        // the physical GPU, so use the target device for the view.
+-        torch::Tensor remote_view = torch::from_blob(remote_ptr, shape, opts);
+-        torch::Tensor local = remote_view.clone();  // P2P copy to local GPU
+-
+-        CUDA_RT_CHECK(cudaIpcCloseMemHandle(remote_ptr));
++    auto take = [&](int index, std::vector<int64_t> shape) -> torch::Tensor {
++        auto local = torch::empty(shape, opts);
++        receive(index, local);
+         return local;
+     };
+
+-    auto ipc_copy_1d = [&](py::bytes handle_bytes, int64_t size) -> torch::Tensor {
+-        return ipc_copy(handle_bytes, {size});
++    auto take_1d = [&](int index, int64_t size) -> torch::Tensor {
++        return take(index, {size});
+     };
+-
+-    printf("[C++ Aggregator] Importing weights from donor via P2P to device %d...\n", target_device_index);
++    printf("[C++ Aggregator] Receiving host-staged weights on device %d...\n", target_device_index);
+     fflush(stdout);
+
+     auto t0 = std::chrono::steady_clock::now();
+@@ -1346,30 +1320,30 @@
+         lw.up_dim = lh["up_dim"].cast<int64_t>();
+
+         // Fused weights
+-        auto qkv_shape = lh["qkv_weight_shape"].cast<py::tuple>();
+-        lw.qkv_weight = ipc_copy(lh["qkv_weight_handle"].cast<py::bytes>(),
++        auto qkv_shape = lh["qkv_weight_shape"].cast<py::list>();
++        lw.qkv_weight = take(lh["qkv_weight_handle"].cast<int>(),
+                                   {qkv_shape[0].cast<int64_t>(), qkv_shape[1].cast<int64_t>()});
+
+-        auto o_shape = lh["o_weight_shape"].cast<py::tuple>();
+-        lw.o_weight = ipc_copy(lh["o_weight_handle"].cast<py::bytes>(),
++        auto o_shape = lh["o_weight_shape"].cast<py::list>();
++        lw.o_weight = take(lh["o_weight_handle"].cast<int>(),
+                                 {o_shape[0].cast<int64_t>(), o_shape[1].cast<int64_t>()});
+
+-        auto down_shape = lh["down_weight_shape"].cast<py::tuple>();
+-        lw.down_weight = ipc_copy(lh["down_weight_handle"].cast<py::bytes>(),
++        auto down_shape = lh["down_weight_shape"].cast<py::list>();
++        lw.down_weight = take(lh["down_weight_handle"].cast<int>(),
+                                    {down_shape[0].cast<int64_t>(), down_shape[1].cast<int64_t>()});
+
+-        auto gateup_shape = lh["gate_up_weight_shape"].cast<py::tuple>();
+-        lw.gate_up_weight = ipc_copy(lh["gate_up_weight_handle"].cast<py::bytes>(),
++        auto gateup_shape = lh["gate_up_weight_shape"].cast<py::list>();
++        lw.gate_up_weight = take(lh["gate_up_weight_handle"].cast<int>(),
+                                       {gateup_shape[0].cast<int64_t>(), gateup_shape[1].cast<int64_t>()});
+
+         // Biases
+         if (lh["has_o_bias"].cast<bool>()) {
+-            lw.o_bias = ipc_copy_1d(lh["o_bias_handle"].cast<py::bytes>(), lh["o_bias_size"].cast<int64_t>());
++            lw.o_bias = take_1d(lh["o_bias_handle"].cast<int>(), lh["o_bias_size"].cast<int64_t>());
+         } else {
+             lw.o_bias = torch::Tensor();
+         }
+         if (lh["has_down_bias"].cast<bool>()) {
+-            lw.down_bias = ipc_copy_1d(lh["down_bias_handle"].cast<py::bytes>(), lh["down_bias_size"].cast<int64_t>());
++            lw.down_bias = take_1d(lh["down_bias_handle"].cast<int>(), lh["down_bias_size"].cast<int64_t>());
+         } else {
+             lw.down_bias = torch::Tensor();
+         }
+@@ -1381,12 +1355,12 @@
+     }
+
+     // Import embed and lm_head
+-    auto embed_shape = handles_dict["embed_weight_shape"].cast<py::tuple>();
+-    g_embed_weight = ipc_copy(handles_dict["embed_weight_handle"].cast<py::bytes>(),
++    auto embed_shape = handles_dict["embed_weight_shape"].cast<py::list>();
++    g_embed_weight = take(handles_dict["embed_weight_handle"].cast<int>(),
+                                {embed_shape[0].cast<int64_t>(), embed_shape[1].cast<int64_t>()});
+
+-    auto lmh_shape = handles_dict["lm_head_weight_shape"].cast<py::tuple>();
+-    g_lm_head_weight = ipc_copy(handles_dict["lm_head_weight_handle"].cast<py::bytes>(),
++    auto lmh_shape = handles_dict["lm_head_weight_shape"].cast<py::list>();
++    g_lm_head_weight = take(handles_dict["lm_head_weight_handle"].cast<int>(),
+                                   {lmh_shape[0].cast<int64_t>(), lmh_shape[1].cast<int64_t>()});
+     g_lm_head_weight_t = g_lm_head_weight.t();
+     g_vocab_size = static_cast<int>(g_embed_weight.size(0));
+@@ -1400,7 +1374,7 @@
+
+     auto t1 = std::chrono::steady_clock::now();
+     double elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+-    printf("[C++ Aggregator] P2P weight import complete: %d layers + embed + lm_head in %.1f ms\n",
++    printf("[C++ Aggregator] Host-staged weight import complete: %d layers + embed + lm_head in %.1f ms\n",
+            num_layers, elapsed_ms);
+     fflush(stdout);
+ }
+@@ -1498,14 +1472,8 @@
+           py::call_guard<py::gil_scoped_release>(),
+           "Run the slot-based aggregator loop (blocking, releases GIL)");
+
+-    // P2P weight transfer (donor/receiver aggregator)
+-    m.def("export_weight_ipc_handles", &export_weight_ipc_handles,
+-          "Export CUDA IPC handles for all weight tensors (donor side)");
+-
+-    m.def("import_weights_from_ipc", &import_weights_from_ipc,
+-          py::arg("handles_dict"),
+-          py::arg("target_device_index"),
+-          "Import weights from another aggregator via P2P copy (receiver side)");
++    m.def("export_weight_sequence", &export_weight_sequence);
++    m.def("import_weight_sequence", &import_weight_sequence);
+
+     // Export op type constants
+     m.attr("OP_EMBED") = OP_EMBED;
+diff --git a/src/worker/worker_sync.py b/src/worker/worker_sync.py
+--- a/src/worker/worker_sync.py
++++ b/src/worker/worker_sync.py
+@@ -66,6 +66,7 @@
+ )
+ from worker.paged_attention import PagedKVCache, build_vllm_cos_sin_cache
+ from worker.adapter_manager import AdapterManager
++from worker.published_adapter import load_record
+ from worker.slot_client import SlotClient, IntraAdapterSlotManager
+
+ _t_module_end = time.perf_counter()
+@@ -106,6 +107,8 @@
+     slot_id: int
+     input_ids: torch.Tensor          # Current input token(s)
+     generated_tokens: List[int]      # Tokens generated so far
++    native_prompt_token_ids: List[int]
++    native_times: List[float] = field(default_factory=list)
+     hidden: torch.Tensor = None      # Current hidden state
+     residual: torch.Tensor = None    # Residual for attention block
+     mlp_residual: torch.Tensor = None  # Residual for MLP block
+@@ -414,6 +417,7 @@
+                     state.prefill_chunks = None  # Next iteration is last chunk
+             else:
+                 # Normal path: last chunk or decode — use sampled token
++                state.native_times.append(time.monotonic())
+                 if state.first_token_time is None:
+                     state.first_token_time = time.perf_counter()
+                     state.first_token_wall = time.time()
+@@ -649,7 +653,7 @@
+
+             data = request.get_json() or {}
+             prompt = data.get('prompt', '')
+-            max_tokens = max(1, min(int(data.get('max_tokens', 256)), MAX_SEQ_LEN))
++            max_tokens = int(data["max_tokens"])
+
+             # Sampling parameters — clamp to safe ranges
+             do_sample  = bool(data.get('do_sample', False))
+@@ -662,6 +666,10 @@
+             if arrival_time is not None:
+                 try:
+                     arrival_time = float(arrival_time)
++                    # The author controller passes wall time to both admission stages.
++                    # Convert the same arrival for elapsed-time feedback; leave the
++                    # absolute admission deadline on its original clock.
++                    arrival_time = _now - (time.time() - arrival_time)
+                     if abs(_now - arrival_time) > 60.0:
+                         arrival_time = _now
+                 except (TypeError, ValueError):
+@@ -671,16 +679,12 @@
+                 _inference_semaphore.release()
+                 return jsonify({"error": "No prompt provided", "success": False}), 400
+
+-            # Pre-tokenization character limit — prevents tokenizer DoS from huge strings
+-            _max_prompt_chars = MAX_SEQ_LEN * 6
+-            if len(prompt) > _max_prompt_chars:
+-                prompt = prompt[-_max_prompt_chars:]
+
+             # Use batched inference engine
+             t_start = time.perf_counter()
+
+             req = InferenceRequest(
+-                request_id=str(uuid.uuid4()),
++                request_id=data["request_id"],
+                 prompt=prompt,
+                 max_tokens=max_tokens,
+                 do_sample=do_sample,
+@@ -781,7 +785,7 @@
+
+         self.running = True
+         log(self.worker_id, f"Starting HTTP server on port {http_port}")
+-        app.run(host='0.0.0.0', port=http_port, threaded=True, use_reloader=False)
++        app.run(host='127.0.0.1', port=http_port, threaded=True, use_reloader=False)
+
+     def shutdown(self):
+         """Clean up resources."""
+@@ -924,7 +928,6 @@
+
+     def _inference_loop(self):
+         """Main inference loop - runs in single thread."""
+-        eos_token_id = self.worker.tokenizer.eos_token_id
+         while self.running:
+             try:
+                 # BOUNDARY: accept + activate
+@@ -947,16 +950,9 @@
+                 while True:
+                     self._generate_one_token_all(active_slots)
+
+-                    # Lightweight inline completion check (no lock, no dict copy)
+-                    any_completed = False
+-                    for state in active_slots.values():
+-                        n = len(state.generated_tokens)
+-                        if n >= state.request.max_tokens:
+-                            any_completed = True
+-                            break
+-                        if n > 0 and eos_token_id is not None and state.generated_tokens[-1] == eos_token_id:
+-                            any_completed = True
+-                            break
++                    # Fixed-output greedy contract: EOS counts as an output token.
++                    any_completed = any(len(s.generated_tokens) >= s.request.max_tokens
++                                        for s in active_slots.values())
+
+                     if any_completed:
+                         break  # exit to full _handle_completions()
+@@ -1005,20 +1001,13 @@
+                 slot_id = self.slot_manager.claim_slot()
+
+                 # Tokenize input
+-                inputs = self.worker.tokenizer(req.prompt, return_tensors="pt")
++                inputs = self.worker.tokenizer(req.prompt, return_tensors="pt", add_special_tokens=True)
++                native_prompt_token_ids = inputs.input_ids[0].tolist()
++                seq_len = len(native_prompt_token_ids)
++                if req.do_sample or req.max_tokens <= 0 or seq_len + req.max_tokens > MAX_SEQ_LEN:
++                    raise ValueError("Invalid fixed-output greedy request")
+                 input_ids = inputs.input_ids.to(self.worker.device)
+-                seq_len = input_ids.size(1)
+
+-                # Truncate input if it exceeds MAX_SEQ_LEN (keep last tokens for context)
+-                if seq_len >= MAX_SEQ_LEN:
+-                    input_ids = input_ids[:, -(MAX_SEQ_LEN - 1):]
+-                    seq_len = input_ids.size(1)
+-
+-                # Cap max_tokens so total sequence fits in KV cache
+-                max_allowed = MAX_SEQ_LEN - seq_len
+-                if req.max_tokens > max_allowed:
+-                    req.max_tokens = max_allowed
+-
+                 # Chunked prefill: split long prompts into chunks
+                 if seq_len > PREFILL_CHUNK_SIZE:
+                     chunks = list(input_ids.split(PREFILL_CHUNK_SIZE, dim=1))
+@@ -1043,6 +1032,7 @@
+                     slot_id=slot_id,
+                     input_ids=first_chunk,
+                     generated_tokens=[],
++                    native_prompt_token_ids=native_prompt_token_ids,
+                     prefill_chunks=remaining_chunks,
+                     prompt_tokens=seq_len,
+                     slot_allocated_time=time.perf_counter(),
+@@ -1103,9 +1093,8 @@
+                     f"(input={state.input_ids.size(1)} tokens)")
+
+     def _handle_completions(self, active_slots=None):
+-        """Handle completed requests (max_tokens reached or EOS generated)."""
++        """Handle completed fixed-length requests."""
+         completed = []
+-        eos_token_id = self.worker.tokenizer.eos_token_id
+
+         if active_slots is None:
+             active_slots = self.slot_manager.get_active_slots()
+@@ -1113,13 +1102,7 @@
+         for slot_id, state in active_slots.items():
+             # Check completion conditions
+             reached_max_tokens = len(state.generated_tokens) >= state.request.max_tokens
+-            hit_eos = (
+-                state.generated_tokens and
+-                eos_token_id is not None and
+-                state.generated_tokens[-1] == eos_token_id
+-            )
+-
+-            if reached_max_tokens or hit_eos:
++            if reached_max_tokens:
+                 # Record end time for metrics
+                 end_time = time.perf_counter()
+
+@@ -1150,7 +1133,7 @@
+                     skip_special_tokens=True
+                 )
+
+-                finish_reason = "eos" if hit_eos else "max_tokens"
++                finish_reason = "max_tokens"
+                 num_tokens = len(state.generated_tokens)
+
+                 # Calculate timing metrics (in milliseconds)
+@@ -1195,6 +1178,13 @@
+                 state.request.future.set_result({
+                     'success': True,
+                     'text': text,
++                    'native_request_id': state.request.request_id,
++                    'native_worker_pid': os.getpid(),
++                    'load_record': load_record(self.worker.adapter_manager.current_adapter_id),
++                    'native_prompt_token_ids': state.native_prompt_token_ids,
++                    'native_output_ids': state.generated_tokens,
++                    'native_times_s': state.native_times,
++                    'native_adapter_id': self.worker.adapter_manager.current_adapter_id,
+                     'tokens': num_tokens,
+                     'prompt_tokens': state.prompt_tokens,
+                     'completion_tokens': num_tokens,
+diff --git a/src/worker/model_builder.py b/src/worker/model_builder.py
+--- a/src/worker/model_builder.py
++++ b/src/worker/model_builder.py
+@@ -141,7 +141,8 @@
+ def load_lora_fast(lora_path: str, device: str, dtype: torch.dtype) -> tuple:
+     """Load LoRA weights directly to the target GPU device."""
+     _validate_adapter_id(lora_path)
+-    adapter_path = _resolve_lora_path(lora_path)
++    from worker.published_adapter import materialize
++    adapter_path = materialize(lora_path)
+     weights, config = _load_lora_raw(adapter_path, device, dtype)
+
+     rank = config['r']
+diff --git a/src/worker/template_process.py b/src/worker/template_process.py
+--- a/src/worker/template_process.py
++++ b/src/worker/template_process.py
+@@ -46,12 +46,10 @@
+ def _setup_per_gpu_mps(device_str):
+     """Set per-GPU MPS env vars before CUDA init."""
+     gpu_idx = device_str.replace("cuda:", "")
+-    pipe_dir = f"/tmp/mps_{gpu_idx}"
+-    if os.path.exists(pipe_dir):
+-        os.environ["CUDA_VISIBLE_DEVICES"] = "0"
+-        os.environ["CUDA_MPS_PIPE_DIRECTORY"] = pipe_dir
+-        return "cuda:0"
+-    return device_str
++    pipe_dir = os.path.join(os.environ["SWARM_RUNTIME"], f"mps_{gpu_idx}")
++    os.environ["CUDA_VISIBLE_DEVICES"] = os.environ["SWARM_GPU_UUIDS"].split(",")[int(gpu_idx)]
++    os.environ["CUDA_MPS_PIPE_DIRECTORY"] = pipe_dir
++    return "cuda:0"
+
+
+ def _run_child(cmd, listener_fd):
+@@ -78,7 +76,10 @@
+         'CUDA_MPS_LOG_DIRECTORY', 'PYTHONPATH', 'PATH',
+         'HOME', 'USER', 'LANG', 'LC_ALL',
+         'LD_LIBRARY_PATH', 'TORCH_HOME', 'HF_HOME',
+-        'PREFILL_CHUNK_SIZE', 'AGG_SECRET',
++        'PREFILL_CHUNK_SIZE', 'AGG_SECRET', 'ADMISSION_SLO_S',
++        'SWARM_RUNTIME', 'SWARM_GPU_UUIDS', 'SWARM_ARTIFACT_ROOT', 'SWARM_MODEL', 'PRIME_REMOTE_TOKEN',
++        'HF_HUB_OFFLINE', 'TRANSFORMERS_OFFLINE', 'PYTORCH_NVML_BASED_CUDA_CHECK',
++        'OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'TOKENIZERS_PARALLELISM',
+         'PROFILE_LAYERS',   # RQ5 IPC overhead benchmark (read after fork)
+     }
+     for key in list(os.environ.keys()):
+@@ -92,20 +93,7 @@
+     os.dup2(log_fd, 2)  # stderr
+     os.close(log_fd)
+
+-    # On Python 3.12+, PyTorch detects native threads from C libraries (libgomp,
+-    # libtorch_cpu) and refuses CUDA init in forked children.  Reset the internal
+-    # flag so CUDA init succeeds — safe because the fork serialized on fork_lock
+-    # and the child has its own address space.
+-    import torch.cuda
+-    torch.cuda._initialized = False
+-    if hasattr(torch.cuda, '_is_in_bad_fork'):
+-        torch.cuda._is_in_bad_fork = lambda: False
+-    # Also reset the C++ level flag if available
+-    try:
+-        torch._C._cuda_resetAccumulatedMemoryStats(0)
+-    except Exception:
+-        pass
+-
++    # The template remains CPU-only and never overrides PyTorch fork safety.
+     # Set per-GPU MPS env vars before any CUDA call
+     device = _setup_per_gpu_mps(cmd.get("device", "cuda:0"))
+
+diff --git a/src/worker/slot_client.py b/src/worker/slot_client.py
+--- a/src/worker/slot_client.py
++++ b/src/worker/slot_client.py
+@@ -5,7 +5,7 @@
+ import torch
+ from typing import Optional
+
+-from config import DTYPE
++from config import DTYPE, DTYPE_CODE
+ import ext_unified_barrier as ub
+ from worker.utils import log, send_msg, recv_msg
+
+@@ -30,7 +30,7 @@
+         self.input_buffer_size = input_buffer_size
+         self.output_buffer_size = output_buffer_size
+         self.sock_lock = threading.Lock()  # Protect socket for concurrent requests
+-        self.dtype_code = 15 if DTYPE == torch.bfloat16 else 16
++        self.dtype_code = DTYPE_CODE
+         self.initialized = False
+
+     def _send(self, obj: dict) -> None:
+diff --git a/src/controller/controller.py b/src/controller/controller.py
+--- a/src/controller/controller.py
++++ b/src/controller/controller.py
+@@ -125,6 +125,7 @@
+
+ class InferenceRequest(BaseModel):
+     """Request body for inference endpoint."""
++    request_id: Optional[str] = None
+     prompt: str
+     adapter_id: Optional[str] = None
+     max_tokens: int = 256
+@@ -425,7 +426,7 @@
+         self._template_socket_path: Optional[str] = None
+         self._template_ready = False
+         self._project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+-        self._logs_dir = os.path.join(self._project_root, "logs")
++        self._logs_dir = os.environ["SWARM_LOG_DIR"]
+
+     async def start(self):
+         """Start the load balancer."""
+@@ -536,7 +537,7 @@
+     async def _start_template(self):
+         """Launch the template process and wait for it to be ready."""
+         os.makedirs(self._logs_dir, exist_ok=True)
+-        self._template_socket_path = f"/tmp/template_{os.getpid()}.sock"
++        self._template_socket_path = os.path.join(os.environ["SWARM_RUNTIME"], f"template_{os.getpid()}.sock")
+
+         # Clean stale socket
+         if os.path.exists(self._template_socket_path):
+@@ -697,15 +698,11 @@
+                 return proc, "fork"
+
+         # Subprocess fallback
+-        # Set per-GPU MPS env vars if per-GPU MPS daemons are running
+         env = os.environ.copy()
+-        worker_device = device
+         gpu_idx = device.replace("cuda:", "")
+-        mps_pipe_dir = f"/tmp/mps_{gpu_idx}"
+-        if os.path.exists(mps_pipe_dir):
+-            env["CUDA_VISIBLE_DEVICES"] = "0"
+-            env["CUDA_MPS_PIPE_DIRECTORY"] = mps_pipe_dir
+-            worker_device = "cuda:0"
++        env["CUDA_VISIBLE_DEVICES"] = env["SWARM_GPU_UUIDS"].split(",")[int(gpu_idx)]
++        env["CUDA_MPS_PIPE_DIRECTORY"] = os.path.join(env["SWARM_RUNTIME"], f"mps_{gpu_idx}")
++        worker_device = "cuda:0"
+
+         cmd = [
+             sys.executable, os.path.join("src", "worker", "worker_sync.py"),
+@@ -799,20 +796,13 @@
+             return False
+
+         gpu_idx = device.replace("cuda:", "")
+-        mps_pipe_dir = f"/tmp/mps_{gpu_idx}"
+-
++        # Same aggregator command as the initial process. The physical
++        # owner opens and retires the private MPS instance with this card.
+         env = os.environ.copy()
+-        # Per-GPU MPS: client CVD must be 0 (MPS server remaps physical GPU N to device 0)
+-        if os.path.exists(mps_pipe_dir):
+-            env["CUDA_VISIBLE_DEVICES"] = "0"
+-            env["CUDA_MPS_PIPE_DIRECTORY"] = mps_pipe_dir
+-            agg_device = "cuda:0"
+-        else:
+-            agg_device = device
+-
+         cmd = [
++            env["SWARM_OBSERVER_PY"], "-B", env["SWARM_CARD_OWNER"], gpu_idx,
+             sys.executable, os.path.join("src", "aggregator.py"),
+-            "--device", agg_device,
++            "--device", "cuda:0",
+             "--port", str(target_tcp_port),
+             "--health-port", str(target_health_port),
+             "--donor-host", "localhost",
+@@ -844,7 +834,7 @@
+                 return False
+             if await self._poll_aggregator_health(target_health_port):
+                 self._aggregator_ready[device] = True
+-                log(f"Aggregator on {device} ready via P2P ({time.time()-start:.1f}s)")
++                log(f"Aggregator on {device} ready via local donor relay ({time.time()-start:.1f}s)")
+                 return True
+             await asyncio.sleep(0.1)
+
+@@ -1716,6 +1706,7 @@
+             url = f"http://127.0.0.1:{worker.http_port}/inference"
+             payload = {
+                 "prompt": req.prompt,
++                "request_id": req.request_id,
+                 "max_tokens": req.max_tokens,
+                 "do_sample": req.do_sample,
+                 "temperature": req.temperature,
+@@ -1745,6 +1736,8 @@
+
+             # Add routing info
+             result['routed_to_worker'] = worker.worker_id
++            result['routed_to_pid'] = worker.process.pid
++            result['routed_device'] = worker.device
+             result['routed_adapter'] = adapter_id
+
+             return result
+@@ -2148,56 +2141,9 @@
+
+
+ @app.post("/v1/chat/completions")
+-async def openai_chat_completions(req: ChatCompletionRequest):
+-    """OpenAI-compatible chat completions endpoint."""
+-    prompt = messages_to_prompt(req.messages)
+-
+-    inference_req = InferenceRequest(
+-        prompt=prompt,
+-        adapter_id=req.model,
+-        max_tokens=req.max_tokens,
+-        do_sample=req.do_sample,
+-        temperature=req.temperature,
+-        top_k=req.top_k,
+-        top_p=req.top_p,
+-    )
+-
+-    result = await lb.route_request(inference_req, arrival_wall_override=req.arrival_time)
+-
+-    if not result.get('success', False):
+-        raise HTTPException(status_code=500, detail=result.get('error', 'Unknown error'))
+-
+-    return {
+-        "id": f"chatcmpl-{uuid.uuid4().hex[:8]}",
+-        "object": "chat.completion",
+-        "created": int(time.time()),
+-        "model": req.model,
+-        "choices": [{
+-            "index": 0,
+-            "message": {
+-                "role": "assistant",
+-                "content": result.get("generated_text", result.get("text", "")),
+-            },
+-            "finish_reason": "stop",
+-        }],
+-        "usage": {
+-            "prompt_tokens": result.get("prompt_tokens", 0),
+-            "completion_tokens": result.get("completion_tokens", 0),
+-            "total_tokens": result.get("total_tokens", 0),
+-        },
+-        "_serverless_metrics": {
+-            # Same security policy as /v1/completions:
+-            # worker_id, adapter_id, routing_ms omitted (topology/timing leakage)
+-            # Timing quantised to 10ms buckets; throughput to 1 decimal
+-            "e2e_ms": round(result.get("e2e_ms", 0) / 10) * 10,
+-            "queue_wait_ms": round(result.get("queue_wait_ms", 0) / 10) * 10,
+-            "ttft_ms": round(result.get("ttft_ms", 0) / 10) * 10,
+-            "decode_time_ms": round(result.get("decode_time_ms", 0) / 10) * 10,
+-            "decode_throughput": round(result.get("decode_throughput", 0), 1),
+-            "gen_throughput": round(result.get("gen_throughput", 0), 1),
+-            "total_throughput": round(result.get("total_throughput", 0), 1),
+-        },
+-    }
++async def fixed_chat_completions(request: Request):
++    from controller.tc_work import serve
++    return await serve(await request.json(), lb, InferenceRequest)
+
+
+ @app.get("/v1/models")
+@@ -2402,7 +2348,7 @@
+     # Run with uvicorn
+     uvicorn.run(
+         app,
+-        host="0.0.0.0",
++        host="127.0.0.1",
+         port=args.port,
+         log_level="info",
+     )
+diff --git a/src/config.py b/src/config.py
+--- a/src/config.py
++++ b/src/config.py
+@@ -3,13 +3,15 @@
+ import torch
+
+ # Model
+-BASE_MODEL_ID: str = 'meta-llama/Llama-3.1-8B-Instruct'
++BASE_MODEL_ID: str = os.environ["SWARM_MODEL"]
+ LORA_ADAPTER_ID: str = 'reissbaker/llama-3.1-8b-abliterated-lora'
+
+ # Devices (defaults — overridden by CLI args in production)
+ WORKER_DEVICE: str = "cuda:0"
+ AGGREGATOR_DEVICE: str = "cuda:0"
+-DTYPE = torch.bfloat16
++DTYPE = torch.float16  # Same local Llama-2-7B checkpoint and precision as the matched trials.
++# c10/core/ScalarType.h, PyTorch 2.5.1; these are enum ordinals, not bit widths.
++DTYPE_CODE = {torch.float16: 5, torch.bfloat16: 15}[DTYPE]
+
+ # GPU Topology
+ AGGREGATOR_GPU: int = 0                # GPU index for initial aggregator launch
+diff --git a/src/host_relay.py b/src/host_relay.py
+new file mode 100644
+--- /dev/null
++++ b/src/host_relay.py
+@@ -0,0 +1,42 @@
++"""Bounded same-host GPU donor transfer for systems without peer mappings."""
++import torch
++
++
++class HostRelay:
++    def __init__(self, sock):
++        self.sock = sock
++        self.staging = torch.empty(16 << 20, dtype=torch.uint8, pin_memory=True)
++        self.wire = memoryview(self.staging.numpy())
++        self.count = self.transferred = 0
++
++    def _slices(self, tensor):
++        if not tensor.is_contiguous():
++            raise ValueError("Expected contiguous fused weight")
++        raw = tensor.detach().view(torch.uint8).view(-1)
++        for block in raw.split(self.staging.numel()):
++            size = block.numel()
++            yield block, self.staging[:size], self.wire[:size]
++            self.transferred += size
++        self.count += 1
++
++    def send(self, tensors):
++        for weight in tensors:
++            for block, stage, view in self._slices(weight):
++                stage.copy_(block)
++                self.sock.sendall(view)
++
++    def receive(self, index, weight):
++        if self.count != index:
++            raise RuntimeError("Donor and receiver disagreed about fused tensor order")
++        for block, stage, view in self._slices(weight):
++            while view:
++                n = self.sock.recv_into(view)
++                if not n:
++                    raise EOFError("Weight transfer ended mid-tensor")
++                view = view[n:]
++            block.copy_(stage)
++
++    @classmethod
++    def send_export(cls, channel, weights):
++        with channel, torch.cuda.device(weights[0].device):
++            cls(channel).send(weights)
+diff --git a/src/worker/published_adapter.py b/src/worker/published_adapter.py
+new file mode 100644
+--- /dev/null
++++ b/src/worker/published_adapter.py
+@@ -0,0 +1,35 @@
++"""Per-load access to the shared, cold, run-owned adapter store."""
++import json
++import os
++import threading
++import uuid
++from functools import lru_cache
++from pathlib import Path
++
++from ieee_tc_serverless_measurement import PublishedArtifactResolver
++
++
++@lru_cache(maxsize=1)
++def _worker_store():
++    # Called in the worker after fork, never in the tokenizer template.
++    root = Path(os.environ["SWARM_ARTIFACT_ROOT"])
++    return PublishedArtifactResolver(json.loads((root / "run_contract.json").read_text()))
++
++
++_receipt = {}
++
++
++def load_record(adapter_path):
++    # Same process serves the request. A warm hit refers back to its load
++    # event; summing per-request references would overcount actual traffic.
++    return _receipt[adapter_path]
++
++
++def materialize(path):
++    store = _worker_store()
++    adapter = Path(path).name
++    # One activation can serve many requests or originate in native prewarm.
++    # The existing resolver checks the exact canonical path, receipt and catalog.
++    event = f"swarm-load:{os.getpid()}:{uuid.uuid4().hex}"
++    _receipt[path] = store._resolve(adapter, path, event, threading.Event())
++    return path
+diff --git a/src/controller/tc_work.py b/src/controller/tc_work.py
+new file mode 100644
+--- /dev/null
++++ b/src/controller/tc_work.py
+@@ -0,0 +1,42 @@
++"""Bridge only the published HTTP representation. Keep native LoRant scheduling."""
++import hashlib
++import json
++import os
++from pathlib import Path
++import time
++
++from fastapi import HTTPException
++
++
++async def serve(body, scheduler, request_cls):
++    ingress = body["_sllm_internal_metrics"]
++    aid = body["lora_adapter_name"]
++    if (not aid or Path(aid).name != aid or aid in {".", ".."}
++            or body["temperature"] != 0 or body["top_p"] != 1 or not body["ignore_eos"]
++            or body["stop"] or body["stop_token_ids"] or body["stream"]):
++        raise HTTPException(400, "Not a canonical fixed-generation request")
++    path = Path(os.environ["SWARM_ARTIFACT_ROOT"]) / "objects" / aid
++    received = time.monotonic()
++    req = request_cls(request_id=body["request_id"], adapter_id=str(path),
++                      prompt=body["canonical_prompt"], max_tokens=body["max_tokens"],
++                      do_sample=False, top_p=1.0, temperature=0.0)
++    # Match native single-node arrival, *not* client planned time, for its
++    # internal 6 s admission rule. External measurement includes the ingress.
++    result = await scheduler.route_request(req)
++    if not result["success"]:
++        raise HTTPException(503, detail=dict(id=req.request_id, adapter_id=aid,
++                                             reason=result["error"], ingress=ingress))
++    result.update(controller_arrived_s=received, ingress=ingress,
++                  prompt_sha256=hashlib.sha256(req.prompt.encode()).hexdigest())
++    tokens = result["native_output_ids"]
++    times = result["native_times_s"]
++    result.update(timing_contract="ieee_tc_swarm_native_v1",
++                  native_adapter_path=result["native_adapter_id"],
++                  native_output_tokens=len(tokens),
++                  completion_token_ids_sha256=hashlib.sha256(
++                      json.dumps(tokens, separators=(",", ":")).encode()).hexdigest(),
++                  native_first_token_monotonic_s=times[0], native_last_token_monotonic_s=times[-1],
++                  control_observation=dict(instance_id=result["routed_to_worker"]))
++    return dict(id=result["native_request_id"], metrics={"ieee_tc": result},
++                usage=dict(prompt_tokens=len(result["native_prompt_token_ids"]),
++                           completion_tokens=result["completion_tokens"]))

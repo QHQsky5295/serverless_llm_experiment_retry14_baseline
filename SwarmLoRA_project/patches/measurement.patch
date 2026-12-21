@@ -1,0 +1,89 @@
+diff --git a/scripts/prepare_ieee_tc_serverless_stack.py b/scripts/prepare_ieee_tc_serverless_stack.py
+--- a/scripts/prepare_ieee_tc_serverless_stack.py
++++ b/scripts/prepare_ieee_tc_serverless_stack.py
+@@ -1065,6 +1065,11 @@
+     observed = response.get('metrics', {}).get('ieee_tc', {})
+     control = observed.get('control_observation', {})
+     backend = prepared.get('native_backend', 'vllm')
++    if backend == 'swarm_lora':
++        if str(ROOT) not in sys.path:
++            sys.path.append(str(ROOT))
++        from SwarmLoRA_project.runtime.http_contract import verified
++        return verified(prepared, response, event, completed, clock_id)
+     if backend == 'hydraserve':
+         if str(ROOT) not in sys.path:
+             sys.path.append(str(ROOT))
+@@ -1350,10 +1355,12 @@
+         rate = cfg.get('rate_scale')
+         return (count == 4000 and cfg.get('schema') in (
+                     'ieee_tc_serverless_http_replay_v1', 'ieee_tc_slora_http_replay_v1',
+-                    'ieee_tc_hydraserve_http_replay_v1', 'ieee_tc_loquetier_http_replay_v1')
++                    'ieee_tc_hydraserve_http_replay_v1', 'ieee_tc_loquetier_http_replay_v1',
++                    'ieee_tc_swarm_http_replay_v1')
+                 and cfg.get('experiment_role') == 'arrival_rate_sensitivity_v1'
+                 and cfg.get('replay_profile') == 'W0' and type(rate) in (int, float)
+-                and rate in (.5, 1., 2., 4., 8.)
++                and rate in ((1., 1.5, 2., 2.5, 3.) if cfg['schema'] == 'ieee_tc_swarm_http_replay_v1'
++                             else (.5, 1., 2., 4., 8.))
+                 and cfg.get('adapter_map') is None and cfg.get('adapter_map_sha256') is None)
+     if view == 'trace_prefix_v1':
+         return count in (100, 1000, 4000)
+@@ -1438,7 +1445,8 @@
+     from transformers import AutoTokenizer
+     if (cfg.get('schema') not in ('ieee_tc_serverless_http_replay_v1', 'ieee_tc_vllm_http_replay_v1',
+                                 'ieee_tc_slora_http_replay_v1', 'ieee_tc_loquetier_http_replay_v1',
+-                                'ieee_tc_hydraserve_http_replay_v1', 'ieee_tc_dlora_http_replay_v1')
++                                'ieee_tc_hydraserve_http_replay_v1', 'ieee_tc_dlora_http_replay_v1',
++                                'ieee_tc_swarm_http_replay_v1')
+             or cfg.get('generation_contract') != 'fixed_length_greedy_v1'
+             or cfg.get('renderer') != 'role_lines_v1'
+             or cfg.get('ingress_mode', 'native_direct_v1') not in
+@@ -1451,6 +1459,10 @@
+         raise ValueError('existing trace changed')
+     tokenizer = AutoTokenizer.from_pretrained(cfg['backbone'], local_files_only=True)
+     prepared = {e.request_id: prepare_frozen_http_request(e, tokenizer, cfg['model']) for e in plan.entries}
++    if cfg['schema'] == 'ieee_tc_swarm_http_replay_v1':
++        for row in prepared.values():
++            row['native_backend'] = 'swarm_lora'
++            row['body']['canonical_prompt'] = row['prompt']
+     if cfg['schema'] == 'ieee_tc_hydraserve_http_replay_v1':
+         for row in prepared.values():
+             row['native_backend'] = 'hydraserve'
+@@ -1538,6 +1550,11 @@
+                 or cfg.get('ingress_mode') != 'service_pre_ready_v1'
+                 or cfg.get('artifact_preparation') != 'native_full_pool_before_service_v1'):
+             raise ValueError('dLoRA requires explicit native-pool/full-pool/pre-ready contracts')
++    elif cfg.get('schema') == 'ieee_tc_swarm_http_replay_v1':
++        if (cfg.get('physical_lifecycle') != 'swarm_aggregator_card_v1'
++                or cfg.get('ingress_mode') != 'service_pre_ready_v1'
++                or not cfg.get('remote_artifacts')):
++            raise ValueError('SwarmLoRA requires physical aggregator ownership and pre-ready ingress')
+     elif cfg.get('schema') == 'ieee_tc_serverless_http_replay_v1':
+         if cfg.get('physical_lifecycle') not in (None, 'native_store_pool_v1'):
+             raise ValueError('unknown ServerlessLLM physical lifecycle contract')
+@@ -2490,11 +2507,13 @@
+                     slora = prepared.get('native_backend') == 'slora'
+                     loquetier = prepared.get('native_backend') == 'loquetier'
+                     dlora = prepared.get('native_backend') == 'dlora'
+-                    aid = (Path(native.get('native_adapter_path', '')).name if slora or loquetier or dlora
++                    swarm = prepared.get('native_backend') == 'swarm_lora'
++                    aid = (Path(native.get('native_adapter_path', '')).name if slora or loquetier or dlora or swarm
+                            else native.get('native_lora_name'))
+                     if (raw['status'] != 200 or event['response'].get('protocol_valid') is not True
+                             or body['id'] != rid or aid != prepared['adapter_id']
+-                            or native['timing_contract'] != ('ieee_tc_dlora_native_v1' if dlora
++                            or native['timing_contract'] != ('ieee_tc_swarm_native_v1' if swarm
++                                                            else 'ieee_tc_dlora_native_v1' if dlora
+                                                             else 'ieee_tc_loquetier_native_v1' if loquetier
+                                                             else 'ieee_tc_slora_native_v1' if slora
+                                                             else 'ieee_tc_native_v1')):
+@@ -2504,7 +2523,8 @@
+                         output_contract_match=True, output_tokens=native['native_output_tokens'],
+                         completion_tokens=body['usage']['completion_tokens'],
+                         requested_completion_tokens=prepared['target_tokens'],
+-                        completion_token_source=('dlora_native_sequence_token_ids' if dlora
++                        completion_token_source=('swarm_aggregator_token_ids' if swarm
++                            else 'dlora_native_sequence_token_ids' if dlora
+                             else 'loquetier_native_integer_token_id' if loquetier
+                             else 'slora_native_sse_token_id' if slora else 'vllm_token_ids'),
+                         adapter_id=aid, instance_id=native['control_observation']['instance_id'],
