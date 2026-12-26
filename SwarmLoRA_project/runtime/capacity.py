@@ -70,14 +70,18 @@ def size(path):
     arch = json.loads((Path(cfg["backbone"]) / "config.json").read_text())
     layers, hidden, heads = (arch[k] for k in ("num_hidden_layers", "hidden_size", "num_attention_heads"))
     kv_heads = arch.get("num_key_value_heads", heads)
-    kv_mib = 2 * layers * kv_heads * (hidden // heads) * 1024 * 2 // (1 << 20)
+    kv_width = kv_heads * (hidden // heads)
+    kv_mib = 2 * layers * kv_width * 1024 * 2 // (1 << 20)
     # Fused rank-16 Q/K/V plus O for each layer, FP16. During a swap the
     # previous and new adapter may be live at the same time.
-    swap_mib = layers * 16 * hidden * (3 + 9 + 1 + 1) * 2 // (1 << 20)
+    # FusedLoRA stores three input factors and a block output with three
+    # ranks over Q+K+V. Only Q (and both O factors) has full width on GQA.
+    factor_width = 3 * hidden + 3 * (hidden + 2 * kv_width) + 2 * hidden
+    swap_mib = (layers * 16 * factor_width * 2 + (1 << 20) - 1) // (1 << 20)
     if not (shared > 0 and per_process >= kv_mib):
         raise ValueError("Cannot infer per-worker headroom from device memory")
     cap = min(22, (min(before) - shared - kv_mib) // (per_process + swap_mib))
-    summary = dict(upstream=cfg["source_revision"], model="7B", workers_per_gpu=cap, gpu_uuids=uuids,
+    summary = dict(upstream=cfg["source_revision"], model=cfg["study_model"], workers_per_gpu=cap, gpu_uuids=uuids,
                    service_mib=shared, slot_growth_mib=per_process, swap_mib=swap_mib, kv_mib=kv_mib,
                    available_mib=before, adapter=chosen, performance_observation=False)
     with (box / "capacity.json").open("x") as f:
