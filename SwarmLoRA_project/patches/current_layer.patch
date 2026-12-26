@@ -1,0 +1,105 @@
+diff --git a/src/worker/worker_sync.py b/src/worker/worker_sync.py
+--- a/src/worker/worker_sync.py
++++ b/src/worker/worker_sync.py
+@@ -253,4 +253,4 @@
+     def qkv_submit_all(self, slots: Dict[int, SlotState], layer_idx: int,
+-                       fused_qkv_modules: List) -> tuple:
++                       fused_qkv) -> tuple:
+         """Submit QKV command and compute LoRA delta. Returns (epoch, deltas)."""
+         epoch = extq.get_barrier_done_epoch()
+@@ -264,5 +264,4 @@
+         )
+         extq.slot_signal_ready(slot_id)
+-        fused_qkv = fused_qkv_modules[layer_idx]
+         if fused_qkv.fused_lora and fused_qkv.fused_lora.has_lora:
+             deltas[slot_id] = fused_qkv.fused_lora(state.hidden)
+@@ -291,5 +290,5 @@
+     def o_proj_submit_all(self, slots: Dict[int, SlotState], layer_idx: int,
+                           attn_outputs: Dict[int, torch.Tensor],
+-                          o_proj_modules: List) -> tuple:
++                          o_proj) -> tuple:
+         """Submit O_PROJ command and compute LoRA delta. Returns (epoch, deltas)."""
+         epoch = extq.get_barrier_done_epoch()
+@@ -304,5 +303,4 @@
+         )
+         extq.slot_signal_ready(slot_id)
+-        o_proj = o_proj_modules[layer_idx]
+         if isinstance(o_proj, SyncRemoteLoRALinear):
+             deltas[slot_id] = o_proj.lora_B(o_proj.lora_A(o_proj.dropout(attn_out))) * o_proj.scaling
+@@ -325,4 +323,4 @@
+     def gate_up_submit_all(self, slots: Dict[int, SlotState], layer_idx: int,
+-                           fused_gate_up_modules: List) -> tuple:
++                           fused_gate_up) -> tuple:
+         """Submit Gate/Up command and compute LoRA delta. Returns (epoch, deltas)."""
+         epoch = extq.get_barrier_done_epoch()
+@@ -336,5 +334,4 @@
+         )
+         extq.slot_signal_ready(slot_id)
+-        fused_gate_up = fused_gate_up_modules[layer_idx]
+         if fused_gate_up.fused_lora and fused_gate_up.fused_lora.has_lora:
+             deltas[slot_id] = fused_gate_up.fused_lora(state.hidden)
+@@ -361,5 +358,5 @@
+     def down_proj_submit_all(self, slots: Dict[int, SlotState], layer_idx: int,
+                              mlp_intermediates: Dict[int, torch.Tensor],
+-                             down_proj_modules: List) -> tuple:
++                             down_proj) -> tuple:
+         """Submit Down_PROJ command and compute LoRA delta. Returns (epoch, deltas)."""
+         epoch = extq.get_barrier_done_epoch()
+@@ -374,5 +371,4 @@
+         )
+         extq.slot_signal_ready(slot_id)
+-        down_proj = down_proj_modules[layer_idx]
+         if isinstance(down_proj, SyncRemoteLoRALinear):
+             deltas[slot_id] = down_proj.lora_B(down_proj.lora_A(down_proj.dropout(mlp_out))) * down_proj.scaling
+@@ -1342,4 +1338,4 @@
+             epoch, qkv_deltas = self.batched_ops.qkv_submit_all(
+-                slots, layer_idx, [l.self_attn._fused_qkv for l in self.layers]
++                slots, layer_idx, fused_qkv
+             )
+             self.batched_ops.barrier_sync(epoch)
+@@ -1360,4 +1356,4 @@
+             epoch, o_deltas = self.batched_ops.o_proj_submit_all(
+-                slots, layer_idx, attn_outputs, [l.self_attn.o_proj for l in self.layers]
++                slots, layer_idx, attn_outputs, attn.o_proj
+             )
+             self.batched_ops.barrier_sync(epoch)
+@@ -1376,4 +1372,4 @@
+             epoch, gate_up_deltas = self.batched_ops.gate_up_submit_all(
+-                slots, layer_idx, [l.mlp._fused_gate_up for l in self.layers]
++                slots, layer_idx, fused_gate_up
+             )
+             self.batched_ops.barrier_sync(epoch)
+@@ -1393,4 +1389,4 @@
+             epoch, down_deltas = self.batched_ops.down_proj_submit_all(
+-                slots, layer_idx, mlp_intermediates, [l.mlp.down_proj for l in self.layers]
++                slots, layer_idx, mlp_intermediates, mlp.down_proj
+             )
+             self.batched_ops.barrier_sync(epoch)
+@@ -1512,5 +1508,5 @@
+             # LORA: compute LoRA delta
+             sync(); tl0 = pc()
+-            fqkv = [l.self_attn._fused_qkv for l in self.layers][layer_idx]
++            fqkv = fused_qkv
+             if fqkv.fused_lora and fqkv.fused_lora.has_lora:
+                 qkv_deltas[slot_id] = fqkv.fused_lora(state.hidden)
+@@ -1578,5 +1574,5 @@
+             # O_PROJ LORA
+             sync(); tl0 = pc()
+-            o_mod = [l.self_attn.o_proj for l in self.layers][layer_idx]
++            o_mod = attn_mod.o_proj
+             if isinstance(o_mod, SyncRemoteLoRALinear):
+                 o_deltas[slot_id] = o_mod.lora_B(o_mod.lora_A(o_mod.dropout(ao))) * o_mod.scaling
+@@ -1636,5 +1632,5 @@
+             # GATE_UP LORA
+             sync(); tl0 = pc()
+-            fgu = [l.mlp._fused_gate_up for l in self.layers][layer_idx]
++            fgu = fused_gate_up
+             if fgu.fused_lora and fgu.fused_lora.has_lora:
+                 gate_up_deltas[slot_id] = fgu.fused_lora(state.hidden)
+@@ -1698,5 +1694,5 @@
+             # DOWN_PROJ LORA
+             sync(); tl0 = pc()
+-            dp_mod = [l.mlp.down_proj for l in self.layers][layer_idx]
++            dp_mod = mlp.down_proj
+             if isinstance(dp_mod, SyncRemoteLoRALinear):
+                 down_deltas[slot_id] = dp_mod.lora_B(dp_mod.lora_A(dp_mod.dropout(dp_input))) * dp_mod.scaling
